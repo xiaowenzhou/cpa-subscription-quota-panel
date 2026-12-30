@@ -60,5 +60,5 @@ jobs:
           release_tag="panel-$UPSTREAM_TAG-$UPSTREAM_REVISION"
           if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
           gh release create "$release_tag" dist/management.html dist/management.html.sha256 --repo "$GITHUB_REPOSITORY" --title "CPA panel $UPSTREAM_TAG with subscription quota" --notes "source_tag: $UPSTREAM_TAG
-source_revision: $UPSTREAM_REVISION
-The asset passed the upstream checks."
+          source_revision: $UPSTREAM_REVISION
+          The asset passed the upstream checks."
