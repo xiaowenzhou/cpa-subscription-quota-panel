@@ -3,62 +3,97 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '17 */3 * * *'
+
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: panel-publish
   cancel-in-progress: false
+
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      publish: ${{ steps.upstream.outputs.publish }}
+      tag: ${{ steps.upstream.outputs.tag }}
+      revision: ${{ steps.upstream.outputs.revision }}
+      digest: ${{ steps.upstream.outputs.digest }}
+      stamp: ${{ steps.upstream.outputs.stamp }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve the latest official stable release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 panel/release.py
       - uses: actions/setup-node@v4
+        if: steps.upstream.outputs.publish == 'true'
         with:
           node-version: '24'
       - uses: oven-sh/setup-bun@v2
+        if: steps.upstream.outputs.publish == 'true'
         with:
           bun-version: '1.4.3'
-      - name: Find latest official panel source
-        id: upstream
-        shell: bash
-        run: |
-          set -euo pipefail
-          remote='https://github.com/router-for-me/Cli-Proxy-API-Management-Center.git'
-          tag="$(git ls-remote --tags --refs "$remote" | awk -F/ '$3 ~ /^v[0-9]+.[0-9]+.[0-9]+$/ {print $3}' | sort -V | tail -1)"
-          test -n "$tag"
-          revision="$(git ls-remote "$remote" "refs/tags/$tag^{}" | awk 'NR == 1 {print $1}')" 
-          if [ -z "$revision" ]; then revision="$(git ls-remote "$remote" "refs/tags/$tag" | awk 'NR == 1 {print $1}')"; fi
-          test "$revision" = "$(printf '%s' "$revision" | grep -E '^[0-9a-f]{40}$')"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "revision=$revision" >> "$GITHUB_OUTPUT"
-      - name: Skip unchanged official revision
-        id: existing
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REVISION: ${{ steps.upstream.outputs.revision }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          body="$(gh release view --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
-          if grep -Fq "source_revision: $REVISION" <<<"$body"; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Build and verify
-        if: steps.existing.outputs.skip != 'true'
+      - name: Reproduce upstream before patching, testing and building
+        if: steps.upstream.outputs.publish == 'true'
         env:
           PANEL_REVISION: ${{ steps.upstream.outputs.revision }}
           PANEL_VERSION: ${{ steps.upstream.outputs.tag }}+subscription-quota.${{ github.run_number }}
+          PANEL_UPSTREAM_SHA256: ${{ steps.upstream.outputs.digest }}
         run: ./panel/build.sh
-      - name: Publish release asset
-        if: steps.existing.outputs.skip != 'true'
+      - name: Exercise login, quota windows and sync with disposable fixtures
+        if: steps.upstream.outputs.publish == 'true'
+        run: |
+          set -eu
+          npm install --ignore-scripts --prefix "$RUNNER_TEMP/check" --no-audit --no-fund puppeteer-core@24.2.1
+          export NODE_PATH="$RUNNER_TEMP/check/node_modules"
+          export CHROME_BIN="$(command -v google-chrome)"
+          CHROME_NO_SANDBOX=1 node panel/check.cjs
+          (cd dist && sha256sum -c management.html.sha256)
+          cp panel/LICENSE.management-center dist/
+      - uses: actions/upload-artifact@v4
+        if: steps.upstream.outputs.publish == 'true'
+        with:
+          name: panel
+          path: |
+            dist/management.html
+            dist/management.html.sha256
+            dist/LICENSE.management-center
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    needs: build
+    if: needs.build.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: panel
+          path: dist
+      - name: Publish checked files without executing upstream code
         env:
           GH_TOKEN: ${{ github.token }}
-          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
-          UPSTREAM_REVISION: ${{ steps.upstream.outputs.revision }}
-        shell: bash
+          TAG: ${{ needs.build.outputs.tag }}
+          REVISION: ${{ needs.build.outputs.revision }}
+          DIGEST: ${{ needs.build.outputs.digest }}
+          STAMP: ${{ needs.build.outputs.stamp }}
         run: |
           set -euo pipefail
-          release_tag="panel-$UPSTREAM_TAG-$UPSTREAM_REVISION"
-          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
-          gh release create "$release_tag" dist/management.html dist/management.html.sha256 --repo "$GITHUB_REPOSITORY" --title "CPA panel $UPSTREAM_TAG with subscription quota" --notes "source_tag: $UPSTREAM_TAG
-          source_revision: $UPSTREAM_REVISION
-          The asset passed the upstream checks."
+          cd dist
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          [[ "$REVISION" =~ ^[0-9a-f]{40}$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$STAMP" =~ ^panel-v[0-9]+[.][0-9]+[.][0-9]+-[0-9a-f]{12}-[0-9a-f]{12}$ ]]
+          [[ "$(sha256sum management.html)" == "$(cat management.html.sha256)" ]]
+          grep -Fq "$TAG+subscription-quota.$GITHUB_RUN_NUMBER" management.html
+          grep -Fq 'X-CPA-Plugin-Generation' management.html
+          printf 'source_tag: %s\nsource_revision: %s\nupstream_sha256: %s\n' "$TAG" "$REVISION" "$DIGEST" > notes.txt
+          gh release create "$STAMP" management.html management.html.sha256 LICENSE.management-center \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title "CPA panel $TAG with subscription quota" --notes-file notes.txt
