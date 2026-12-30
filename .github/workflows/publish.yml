@@ -1,0 +1,63 @@
+name: Publish patched CPA panel
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 */3 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: panel-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.3'
+      - name: Find latest official panel source
+        id: upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          remote='https://github.com/router-for-me/Cli-Proxy-API-Management-Center.git'
+          tag="$(git ls-remote --tags --refs "$remote" | awk -F/ '$3 ~ /^v[0-9]+.[0-9]+.[0-9]+$/ {print $3}' | sort -V | tail -1)"
+          test -n "$tag"
+          revision="$(git ls-remote "$remote" "refs/tags/$tag" | awk 'NR == 1 {print $1}')"
+          test "$revision" = "$(printf '%s' "$revision" | grep -E '^[0-9a-f]{40}$')"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+      - name: Skip unchanged official revision
+        id: existing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.upstream.outputs.revision }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          body="$(gh release view --repo "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null || true)"
+          if grep -Fq "source_revision: $REVISION" <<<"$body"; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Build and verify
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          PANEL_REVISION: ${{ steps.upstream.outputs.revision }}
+          PANEL_VERSION: ${{ steps.upstream.outputs.tag }}+subscription-quota.${{ github.run_number }}
+        run: ./panel/build.sh
+      - name: Publish release asset
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+          UPSTREAM_REVISION: ${{ steps.upstream.outputs.revision }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag="panel-$UPSTREAM_TAG-$UPSTREAM_REVISION"
+          if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          gh release create "$release_tag" dist/management.html dist/management.html.sha256 --repo "$GITHUB_REPOSITORY" --title "CPA panel $UPSTREAM_TAG with subscription quota" --notes "source_tag: $UPSTREAM_TAG
+source_revision: $UPSTREAM_REVISION
+The asset passed the upstream checks."

@@ -1,0 +1,876 @@
+diff --git a/src/features/authFiles/components/ProviderTabs.tsx b/src/features/authFiles/components/ProviderTabs.tsx
+index 19e1113..6dbb7f8 100644
+--- a/src/features/authFiles/components/ProviderTabs.tsx
++++ b/src/features/authFiles/components/ProviderTabs.tsx
+@@ -1,7 +1,7 @@
+ import { ProviderArtwork } from '@/components/common/ProviderArtwork';
+ import { useEffect, useRef } from 'react';
+ import { useTranslation } from 'react-i18next';
+-import { IconFilterAll } from '@/components/ui/icons';
++import { IconFilterAll, IconSidebarPlugins } from '@/components/ui/icons';
+ import {
+   getAuthFileIcon,
+   getThemeSurfaceIconBackground,
+@@ -60,6 +60,8 @@ export function ProviderTabs({
+           >
+             {type === 'all' ? (
+               <IconFilterAll className={styles.tabGlyph} size={15} />
++            ) : type === 'plugin' ? (
++              <IconSidebarPlugins className={styles.tabGlyph} size={15} />
+             ) : (
+               <span
+                 className={styles.tabIconWrap}
+diff --git a/src/features/authFiles/constants.ts b/src/features/authFiles/constants.ts
+index 082b198..de19397 100644
+--- a/src/features/authFiles/constants.ts
++++ b/src/features/authFiles/constants.ts
+@@ -166,6 +166,7 @@ export const isProblemAuthFile = (file: AuthFileItem): boolean => {
+
+ export const getTypeLabel = (t: TFunction, type: string): string => {
+   const providerKey = normalizeProviderKey(type);
++  if (providerKey === 'plugin') return t('nav.plugins');
+   const key = `auth_files.filter_${providerKey}`;
+   const translated = t(key);
+   if (translated !== key) return translated;
+diff --git a/src/features/quota/QuotaPage.tsx b/src/features/quota/QuotaPage.tsx
+index 4f027f5..3118680 100644
+--- a/src/features/quota/QuotaPage.tsx
++++ b/src/features/quota/QuotaPage.tsx
+@@ -9,6 +9,7 @@
+  */
+
+ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
++import { useLocation } from 'react-router-dom';
+ import { useTranslation } from 'react-i18next';
+ import { authFilesApi } from '@/services/api';
+ import { Button } from '@/components/ui/Button';
+@@ -58,12 +59,14 @@ import {
+ } from './providers/codex/creditOverage';
+ import type { QuotaProviderType } from './providers/types';
+ import { useDevinQuotaAutoLoad } from './providers/devin/useDevinQuotaAutoLoad';
++import { useSubscriptionAccounts, useSubscriptionAutoLoad } from './hooks/useSubscriptionQuota';
+ import { useQuotaActions } from './hooks/useQuotaActions';
+ import { useQuotaBatchLoader } from './hooks/useQuotaBatchLoader';
+ import { readQuotaUiState, writeQuotaUiState } from './uiState';
+ import styles from './QuotaPage.module.scss';
+
+ const TAB_IDS: string[] = ['all', ...QUOTA_TAB_ORDER];
++const SUBSCRIPTION_TABS = ['all', 'plugin', ...QUOTA_TAB_ORDER.filter((type) => type !== 'plugin')];
+ const SKELETON_CARD_COUNT = 6;
+
+ /**
+@@ -80,7 +83,12 @@ export function QuotaPage() {
+   const [files, setFiles] = useState<AuthFileItem[]>([]);
+   const [loading, setLoading] = useState(true);
+   const [error, setError] = useState('');
+-  const [tab, setTab] = useState<QuotaTabId>(() => readQuotaUiState()?.tab ?? 'all');
++  const { search: routeSearch } = useLocation();
++  const [tab, setTab] = useState<QuotaTabId>(() =>
++    new URLSearchParams(routeSearch).get('tab') === 'plugin'
++      ? 'plugin'
++      : (readQuotaUiState()?.tab ?? 'all')
++  );
+   const [sortMode, setSortMode] = useState<QuotaSortMode>(
+     () => readQuotaUiState()?.sortMode ?? 'default'
+   );
+@@ -99,6 +107,8 @@ export function QuotaPage() {
+
+   const sessionGeneration = useQuotaStore((state) => state.cacheGeneration);
+   const [filesGeneration, setFilesGeneration] = useState<number | null>(null);
++  const subscriptions = useSubscriptionAccounts(!disableControls, sessionGeneration);
++  const { sync } = subscriptions;
+   const listRequestRef = useRef(0);
+   const loadFiles = useCallback(async () => {
+     const requestId = ++listRequestRef.current;
+@@ -111,6 +121,7 @@ export function QuotaPage() {
+     const isCurrent = () =>
+       requestId === listRequestRef.current &&
+       sessionGeneration === useQuotaStore.getState().cacheGeneration;
++    sync();
+     setLoading(true);
+     setError('');
+     try {
+@@ -125,7 +136,7 @@ export function QuotaPage() {
+     } finally {
+       if (isCurrent()) setLoading(false);
+     }
+-  }, [connectionStatus, sessionGeneration, t]);
++  }, [connectionStatus, sessionGeneration, sync, t]);
+
+   useHeaderRefresh(loadFiles);
+
+@@ -191,7 +202,14 @@ export function QuotaPage() {
+   const tick = useNow(sortMode !== 'default');
+   const sortNow = sortMode === 'default' ? 0 : tick;
+
+-  const entries = useMemo(() => classifyQuotaFiles(files), [files]);
++  const entries = useMemo(() => {
++    const native = classifyQuotaFiles(filesGeneration === sessionGeneration ? files : []);
++    const indices = new Set(
++      native.map(({ file }) => String(file.authIndex ?? file['auth_index'] ?? ''))
++    );
++    const extra = subscriptions.files.filter((file) => !indices.has(String(file.authIndex)));
++    return [...classifyQuotaFiles(extra), ...native];
++  }, [files, filesGeneration, sessionGeneration, subscriptions.files]);
+   const tabCounts = useMemo(() => buildTabCounts(entries), [entries]);
+   // Account-level settings span every page and tab, so count over all entries.
+   const codexCreditOverageCounts = useMemo(
+@@ -276,6 +294,7 @@ export function QuotaPage() {
+     entries.forEach((entry) => survivorsByType.get(entry.type)?.add(getQuotaCacheKey(entry.file)));
+
+     QUOTA_TAB_ORDER.forEach((type) => {
++      if (type === 'plugin' && subscriptions.pending) return;
+       const survivors = survivorsByType.get(type) ?? new Set<string>();
+       const setQuota = getQuotaSetter(QUOTA_ADAPTERS[type]);
+       setQuota((prev) => {
+@@ -286,7 +305,7 @@ export function QuotaPage() {
+         return next;
+       });
+     });
+-  }, [entries, error, filesGeneration, loading, sessionGeneration]);
++  }, [entries, error, filesGeneration, loading, sessionGeneration, subscriptions.pending]);
+
+   /* ---------- 加载与操作 ---------- */
+
+@@ -340,6 +359,12 @@ export function QuotaPage() {
+   );
+
+   const canUseActions = !disableControls && !loading && filesGeneration === sessionGeneration;
++  useSubscriptionAutoLoad(
++    pageItems,
++    subscriptions.checkedAt,
++    !canUseActions || batchLoading,
++    refreshQuota
++  );
+
+   /* ---------- 首屏卡片一次性级联入场 ----------
+    * 首批数据渲染后立即翻转 cardsAnimated；已挂载的卡片在挂载时捕获过自己的
+@@ -403,7 +428,7 @@ export function QuotaPage() {
+         {/* 提供商导航与搜索工具栏分层，避免不同控件争夺视觉焦点。 */}
+         <div className={styles.tabsRow} data-reveal>
+           <ProviderTabs
+-            types={TAB_IDS}
++            types={subscriptions.files.length ? SUBSCRIPTION_TABS : TAB_IDS}
+             counts={tabCounts}
+             active={tab}
+             resolvedTheme={resolvedTheme}
+@@ -452,6 +477,12 @@ export function QuotaPage() {
+           </div>
+         </div>
+
++        {subscriptions.failed && (
++          <div className={styles.errorBanner} role="alert">
++            {t('plugin_quota.load_failed', { message: t('notification.refresh_failed') })}
++          </div>
++        )}
++
+         {error && (
+           <div className={styles.errorBanner} role="alert">
+             {error}
+diff --git a/src/features/quota/components/QuotaBody.module.scss b/src/features/quota/components/QuotaBody.module.scss
+index 0d52b43..f65db2b 100644
+--- a/src/features/quota/components/QuotaBody.module.scss
++++ b/src/features/quota/components/QuotaBody.module.scss
+@@ -27,6 +27,17 @@
+   min-width: 0;
+ }
+
++[data-subscription-window] .quotaRowHeader {
++  flex-direction: row;
++  align-items: baseline;
++  flex-wrap: wrap;
++  gap: 3px 8px;
++
++  .quotaModel {
++    width: auto;
++  }
++}
++
+ .quotaModel {
+   min-width: 0;
+   font-size: 12.5px;
+diff --git a/src/features/quota/components/QuotaCard.module.scss b/src/features/quota/components/QuotaCard.module.scss
+index efec78e..5cf8c1e 100644
+--- a/src/features/quota/components/QuotaCard.module.scss
++++ b/src/features/quota/components/QuotaCard.module.scss
+@@ -75,6 +75,12 @@
+   color: var(--text-secondary);
+ }
+
++.indexSuffix {
++  color: var(--text-tertiary);
++  font-size: 11px;
++  font-weight: 500;
++}
++
+ .fileName {
+   min-width: 0;
+   font-family: $font-mono;
+diff --git a/src/features/quota/components/QuotaCard.tsx b/src/features/quota/components/QuotaCard.tsx
+index 8da5941..cc47f13 100644
+--- a/src/features/quota/components/QuotaCard.tsx
++++ b/src/features/quota/components/QuotaCard.tsx
+@@ -9,6 +9,7 @@ import { useState, type CSSProperties } from 'react';
+ import { useTranslation } from 'react-i18next';
+ import { IconChevronDown, IconRefreshCw } from '@/components/ui/icons';
+ import type { ClaudeQuotaState, CodexQuotaState, ResolvedTheme } from '@/types';
++import { SUBSCRIPTION_PLUGIN } from '@/services/api/subscriptionQuota';
+ import { getQuotaDisplayName } from '@/utils/quota/identity';
+ import {
+   getAuthFileIcon,
+@@ -158,7 +159,13 @@ export function QuotaCard(props: QuotaCardProps) {
+           </ProviderArtwork>
+         </span>
+         <span className={styles.fileName} title={displayName}>
+-          {displayName}
++          {file.provider === SUBSCRIPTION_PLUGIN && typeof file.authIndex === 'string' ? (
++            <>
++              {file.name} <span className={styles.indexSuffix}>· {file.authIndex.slice(-6)}</span>
++            </>
++          ) : (
++            displayName
++          )}
+         </span>
+         {glance !== undefined && (
+           <button
+diff --git a/src/features/quota/hooks/useQuotaActions.ts b/src/features/quota/hooks/useQuotaActions.ts
+index 2b6603d..550d5b6 100644
+--- a/src/features/quota/hooks/useQuotaActions.ts
++++ b/src/features/quota/hooks/useQuotaActions.ts
+@@ -27,7 +27,7 @@ export function useQuotaActions(disableControls: boolean) {
+   const [resettingQuotaName, setResettingQuotaName] = useState<string | null>(null);
+
+   const refreshQuota = useCallback(
+-    async (file: AuthFileItem, adapter: QuotaAdapter) => {
++    async (file: AuthFileItem, adapter: QuotaAdapter, silent = false) => {
+       if (disableControls || file.disabled) return;
+       const cacheKey = getQuotaCacheKey(file);
+       if (resettingQuotaName === cacheKey) return;
+@@ -35,34 +35,39 @@ export function useQuotaActions(disableControls: boolean) {
+       const cacheGeneration = captureQuotaCacheGeneration(file.name);
+       const setQuota = getQuotaSetter(adapter);
+
++      const loadingState = adapter.buildLoadingState();
+       setQuota((prev) => ({
+         ...prev,
+-        [cacheKey]: adapter.buildLoadingState(),
++        [cacheKey]: loadingState,
+       }));
+
+       try {
+         const data = await adapter.fetchQuota(file, t);
+         commitIfQuotaCacheCurrent(cacheGeneration, () => {
++          if (silent && getQuotaState(adapter, file) !== loadingState) return;
+           const successState = adapter.buildSuccessState(data);
+           setQuota((prev) => ({
+             ...prev,
+             [cacheKey]: successState,
+           }));
+           void enrichQuotaInBackground(adapter, file, data, successState, t);
+-          showNotification(t('auth_files.quota_refresh_success', { name: file.name }), 'success');
++          if (!silent)
++            showNotification(t('auth_files.quota_refresh_success', { name: file.name }), 'success');
+         });
+       } catch (err: unknown) {
+         const message = err instanceof Error ? err.message : t('common.unknown_error');
+         const status = getStatusFromError(err);
+         commitIfQuotaCacheCurrent(cacheGeneration, () => {
++          if (silent && getQuotaState(adapter, file) !== loadingState) return;
+           setQuota((prev) => ({
+             ...prev,
+             [cacheKey]: adapter.buildErrorState(message, status, err),
+           }));
+-          showNotification(
+-            t('auth_files.quota_refresh_failed', { name: file.name, message }),
+-            'error'
+-          );
++          if (!silent)
++            showNotification(
++              t('auth_files.quota_refresh_failed', { name: file.name, message }),
++              'error'
++            );
+         });
+       }
+     },
+diff --git a/src/features/quota/hooks/useSubscriptionQuota.ts b/src/features/quota/hooks/useSubscriptionQuota.ts
+new file mode 100644
+index 0000000..4bae915
+--- /dev/null
++++ b/src/features/quota/hooks/useSubscriptionQuota.ts
+@@ -0,0 +1,101 @@
++import { useCallback, useEffect, useRef, useState } from 'react';
++import { listSubscriptionAccounts, SUBSCRIPTION_PLUGIN } from '@/services/api/subscriptionQuota';
++import { useAuthStore, useQuotaStore } from '@/stores';
++import type { AuthFileItem } from '@/types';
++import { selectedQuotaPluginId } from '@/utils/quota';
++import { getQuotaCacheKey } from '@/utils/quota/identity';
++import type { QuotaFileEntry } from '../logic';
++import { QUOTA_ADAPTERS } from '../providers';
++import type { useQuotaActions } from './useQuotaActions';
++
++const SYNC_MS = 30_000;
++const REFRESH_MS = 5 * 60_000;
++const EMPTY: AuthFileItem[] = [];
++
++type Snapshot = { session: number; files: AuthFileItem[]; checkedAt: number; failed: boolean };
++
++/** Independent of the credentials request: don't put the grid back into loading on every poll. */
++export function useSubscriptionAccounts(connected: boolean, session: number) {
++  const enabled = useAuthStore((state) => state.supportsPlugin) && connected;
++  const [snapshot, setSnapshot] = useState<Snapshot>();
++  const reload = useRef<() => void>(undefined);
++  const sync = useCallback(() => reload.current?.(), []);
++
++  useEffect(() => {
++    if (!enabled) {
++      setSnapshot(undefined);
++      return;
++    }
++    const controller = new AbortController();
++    let busy = false;
++    const isCurrent = () =>
++      !controller.signal.aborted && useQuotaStore.getState().cacheGeneration === session;
++    const poll = async () => {
++      if (busy || document.hidden || !isCurrent()) return;
++      busy = true;
++      try {
++        const files = await listSubscriptionAccounts(controller.signal);
++        if (isCurrent()) setSnapshot({ session, files, checkedAt: Date.now(), failed: false });
++      } catch {
++        if (isCurrent())
++          setSnapshot((previous) => ({
++            session,
++            files: previous?.session === session ? previous.files : EMPTY,
++            checkedAt: 0,
++            failed: true,
++          }));
++      } finally {
++        busy = false;
++      }
++    };
++    reload.current = poll;
++    void poll();
++    const timer = window.setInterval(poll, SYNC_MS);
++    window.addEventListener('focus', poll);
++    document.addEventListener('visibilitychange', poll);
++    return () => {
++      controller.abort();
++      reload.current = undefined;
++      window.clearInterval(timer);
++      window.removeEventListener('focus', poll);
++      document.removeEventListener('visibilitychange', poll);
++    };
++  }, [enabled, session]);
++
++  const current = enabled && snapshot?.session === session ? snapshot : undefined;
++  return {
++    sync,
++    files: current?.files ?? EMPTY,
++    checkedAt: current?.checkedAt ?? 0,
++    pending: enabled && !current,
++    failed: current?.failed ?? false,
++  };
++}
++
++/** Only the current page queries upstream. Native providers retain their own loading rules. */
++export function useSubscriptionAutoLoad(
++  items: QuotaFileEntry[],
++  checkedAt: number,
++  disabled: boolean,
++  refresh: ReturnType<typeof useQuotaActions>['refreshQuota']
++) {
++  const lastAttempt = useRef(new Map<string, number>());
++  const session = useQuotaStore((state) => state.cacheGeneration);
++  useEffect(() => {
++    lastAttempt.current.clear();
++  }, [session]);
++  useEffect(() => {
++    if (disabled || !checkedAt || document.hidden) return;
++    const now = Date.now();
++    const attempts = lastAttempt.current;
++    for (const [key, time] of attempts) if (now - time >= REFRESH_MS) attempts.delete(key);
++    for (const { type, file } of items) {
++      if (type !== 'plugin' || selectedQuotaPluginId(file) !== SUBSCRIPTION_PLUGIN) continue;
++      const key = getQuotaCacheKey(file);
++      const cached = useQuotaStore.getState().pluginQuota[key];
++      if (cached && attempts.has(key)) continue;
++      attempts.set(key, now);
++      if (cached?.status !== 'loading') void refresh(file, QUOTA_ADAPTERS.plugin, true);
++    }
++  }, [items, disabled, checkedAt, refresh, session]);
++}
+diff --git a/src/features/quota/logic.ts b/src/features/quota/logic.ts
+index 839a8ce..a682ff7 100644
+--- a/src/features/quota/logic.ts
++++ b/src/features/quota/logic.ts
+@@ -3,6 +3,7 @@
+  * React-free —— 由 tests/quotaPageLogic.test.ts 直接消费。
+  */
+
++import { SUBSCRIPTION_PLUGIN } from '@/services/api/subscriptionQuota';
+ import type { AuthFileItem } from '@/types';
+ import { ANTIGRAVITY_CONFIG } from './providers/antigravity/data';
+ import { CLAUDE_CONFIG } from './providers/claude/data';
+@@ -79,9 +80,11 @@ export function filterEntriesBySearch(entries: QuotaFileEntry[], search: string)
+   const query = search.trim().toLowerCase();
+   if (!query) return entries;
+   return entries.filter(({ file }) =>
+-    [file.name, file.email].some(
+-      (value) => typeof value === 'string' && value.toLowerCase().includes(query)
+-    )
++    [
++      file.name,
++      file.email,
++      file.provider === SUBSCRIPTION_PLUGIN ? file.authIndex : undefined,
++    ].some((value) => typeof value === 'string' && value.toLowerCase().includes(query))
+   );
+ }
+
+diff --git a/src/features/quota/providers/plugin/PluginQuotaBody.tsx b/src/features/quota/providers/plugin/PluginQuotaBody.tsx
+index 5bb3575..88e2e04 100644
+--- a/src/features/quota/providers/plugin/PluginQuotaBody.tsx
++++ b/src/features/quota/providers/plugin/PluginQuotaBody.tsx
+@@ -10,6 +10,20 @@ const formatReset = (value: string | undefined): string => {
+   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+ };
+
++const localTime = (value: string, language: string) => {
++  const date = new Date(value);
++  return Number.isNaN(date.getTime())
++    ? value
++    : date.toLocaleString(language, {
++        year: 'numeric',
++        month: '2-digit',
++        day: '2-digit',
++        hour: '2-digit',
++        minute: '2-digit',
++        hour12: false,
++      });
++};
++
+ const formatMetric = (metric: PluginQuotaMetric): string => {
+   const value =
+     metric.format === 'currency' && metric.currency
+@@ -21,7 +35,14 @@ const formatMetric = (metric: PluginQuotaMetric): string => {
+ };
+
+ export function PluginQuotaBody({ quota, classes }: QuotaBodyProps<PluginQuotaState>) {
+-  const { t } = useTranslation();
++  const { t, i18n } = useTranslation();
++  const windows = quota.subscriptionWindows
++    ? new Map([
++        ['5h', t('antigravity_quota.five_hour_limit')],
++        ['weekly', t('antigravity_quota.weekly_limit')],
++        ['monthly', t('antigravity_quota.monthly_limit')],
++      ])
++    : undefined;
+   const plan =
+     quota.subscription?.tierName || quota.subscription?.plan || quota.subscription?.tierId;
+
+@@ -37,7 +58,13 @@ export function PluginQuotaBody({ quota, classes }: QuotaBodyProps<PluginQuotaSt
+           )}
+           {quota.summary.map((metric) => (
+             <span key={metric.key} className={classes.codexPlanItem}>
+-              <span className={classes.codexPlanLabel}>{metric.label}</span>
++              <span className={classes.codexPlanLabel}>
++                {windows
++                  ? metric.label.replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/, (value) =>
++                      localTime(value, i18n.language)
++                    )
++                  : metric.label}
++              </span>
+               <span className={classes.codexPlanValue}>{formatMetric(metric)}</span>
+             </span>
+           ))}
+@@ -48,28 +75,55 @@ export function PluginQuotaBody({ quota, classes }: QuotaBodyProps<PluginQuotaSt
+       ) : (
+         quota.groups.map((group) => (
+           <div key={group.id} className={classes.antigravityQuotaGroup}>
+-            <div className={classes.antigravityQuotaGroupHeader}>
+-              <span>
+-                <span className={classes.antigravityQuotaGroupTitle}>{group.label}</span>
+-                {group.description && <InfoTip content={group.description} label={group.label} />}
+-              </span>
+-            </div>
++            {(!windows || group.label !== plan) && (
++              <div className={classes.antigravityQuotaGroupHeader}>
++                <span>
++                  <span className={classes.antigravityQuotaGroupTitle}>{group.label}</span>
++                  {group.description && <InfoTip content={group.description} label={group.label} />}
++                </span>
++              </div>
++            )}
+             {group.buckets.map((bucket, index) => {
+-              const percent = Math.round(Math.max(0, Math.min(1, bucket.remainingFraction)) * 100);
++              const remaining = Math.max(0, Math.min(1, bucket.remainingFraction));
++              const percent = windows
++                ? Math.round(remaining * 10000) / 100
++                : Math.round(remaining * 100);
+               return (
+-                <div key={bucket.id} className={classes.quotaRow}>
++                <div
++                  key={bucket.id}
++                  className={classes.quotaRow}
++                  data-subscription-window={windows ? '' : undefined}
++                >
+                   <div className={classes.quotaRowHeader}>
+                     <span className={classes.quotaModel} title={bucket.description}>
+-                      {bucket.label}
++                      {windows?.get(bucket.window ?? '') ?? bucket.label}
+                     </span>
+                     <div className={classes.quotaMeta}>
+                       <span className={classes.quotaPercent}>
+                         {t('plugin_quota.remaining_percent', { percent })}
+                       </span>
+-                      <span className={classes.quotaReset}>{formatReset(bucket.resetTime)}</span>
++                      {!windows && (
++                        <span className={classes.quotaReset}>{formatReset(bucket.resetTime)}</span>
++                      )}
+                     </div>
+                   </div>
+                   <QuotaMeter percent={percent} classes={classes} index={index} />
++                  {windows && (bucket.description || bucket.resetTime) && (
++                    <div className={`${classes.quotaRowHeader} ${classes.quotaAmount}`}>
++                      {bucket.description && (
++                        <span title={bucket.description}>
++                          {bucket.description.replace(/\d+\.\d{5,}/g, (value) =>
++                            String(Number(Number(value).toFixed(4)))
++                          )}
++                        </span>
++                      )}
++                      {bucket.resetTime && (
++                        <time title={formatReset(bucket.resetTime)} dateTime={bucket.resetTime}>
++                          {t('xai_quota.resets_label')} {localTime(bucket.resetTime, i18n.language)}
++                        </time>
++                      )}
++                    </div>
++                  )}
+                 </div>
+               );
+             })}
+diff --git a/src/features/quota/providers/plugin/data.ts b/src/features/quota/providers/plugin/data.ts
+index 6e8c7ef..9d5a974 100644
+--- a/src/features/quota/providers/plugin/data.ts
++++ b/src/features/quota/providers/plugin/data.ts
+@@ -8,6 +8,7 @@ import type {
+   PluginQuotaState,
+ } from '@/types';
+ import { apiClient } from '@/services/api/client';
++import { SUBSCRIPTION_PLUGIN } from '@/services/api/subscriptionQuota';
+ import { pluginsApi } from '@/services/api/plugins';
+ import { normalizeAuthIndex } from '@/utils/authIndex';
+ import {
+@@ -24,6 +25,7 @@ type PluginQuotaPayload = AntigravityQuotaSummaryPayload & {
+ };
+
+ type PluginQuotaData = {
++  subscriptionWindows?: boolean;
+   groups: PluginQuotaState['groups'];
+   subscription: AntigravityQuotaSubscription | null;
+   summary: PluginQuotaMetric[];
+@@ -142,6 +144,7 @@ export const fetchPluginQuota = async (
+     { auth_index: authIndex }
+   );
+   return {
++    ...(pluginId === SUBSCRIPTION_PLUGIN ? { subscriptionWindows: true } : {}),
+     groups: buildAntigravityQuotaGroups(payload),
+     subscription: normalizeSubscription(payload.subscription),
+     summary: normalizePluginQuotaSummary(payload.summary),
+diff --git a/src/router/MainRoutes.tsx b/src/router/MainRoutes.tsx
+index 015690b..1f678e3 100644
+--- a/src/router/MainRoutes.tsx
++++ b/src/router/MainRoutes.tsx
+@@ -33,6 +33,10 @@ const createMainRoutes = (supportsPlugin: boolean) => [
+   { path: '/quota', element: <QuotaPage /> },
+   ...(supportsPlugin
+     ? [
++        {
++          path: '/plugin-pages/subscription-quota/0',
++          element: <Navigate to="/quota?tab=plugin" replace />,
++        },
+         { path: '/plugin-pages/:pluginId/:menuIndex', element: <PluginResourcePage /> },
+         { path: '/plugins', element: <PluginsPage /> },
+         // The store is now the Store view of the plugins page; keep old links working.
+diff --git a/src/services/api/plugins.ts b/src/services/api/plugins.ts
+index 46fe77a..1283c99 100644
+--- a/src/services/api/plugins.ts
++++ b/src/services/api/plugins.ts
+@@ -146,6 +146,26 @@ const normalizePluginEntry = (value: unknown): PluginListEntry | null => {
+
+   const metadata = normalizeMetadata(value.metadata);
+   const configFields = normalizeConfigFields(value.config_fields);
++  const generation = value.runtime_generation;
++  const sha256 = value.artifact_sha256;
++  const management =
++    value.fused !== true &&
++    typeof generation === 'number' &&
++    Number.isSafeInteger(generation) &&
++    generation > 0 &&
++    typeof sha256 === 'string' &&
++    /^[a-f0-9]{64}$/i.test(sha256) &&
++    Array.isArray(value.management_routes)
++      ? {
++          generation,
++          sha256,
++          getPaths: value.management_routes.flatMap((route) =>
++            isRecord(route) && route.method === 'GET' && typeof route.path === 'string'
++              ? [route.path]
++              : []
++          ),
++        }
++      : undefined;
+   const supportsOAuth = asBoolean(value.supports_oauth);
+   const oauthProvider = normalizePluginOAuthProvider(value.oauth_provider);
+   // 旧后端只发单数 `oauth_provider`，单数字段原样保留，既有消费方行为不变。
+@@ -161,6 +181,7 @@ const normalizePluginEntry = (value: unknown): PluginListEntry | null => {
+     path: asString(value.path).trim(),
+     configured: asBoolean(value.configured),
+     registered: asBoolean(value.registered),
++    ...(management ? { management } : {}),
+     enabled: value.enabled !== false,
+     effectiveEnabled: asBoolean(value.effective_enabled),
+     supportsOAuth,
+@@ -344,8 +365,8 @@ export interface PluginStoreInstallOptions {
+ }
+
+ export const pluginsApi = {
+-  async list(): Promise<PluginListResponse> {
+-    const data = await apiClient.get('/plugins');
++  async list(signal?: AbortSignal): Promise<PluginListResponse> {
++    const data = await apiClient.get('/plugins', signal ? { signal } : undefined);
+     return normalizePluginList(data);
+   },
+
+diff --git a/src/services/api/subscriptionQuota.ts b/src/services/api/subscriptionQuota.ts
+new file mode 100644
+index 0000000..602b190
+--- /dev/null
++++ b/src/services/api/subscriptionQuota.ts
+@@ -0,0 +1,70 @@
++import type { AuthFileItem } from '@/types';
++import { isRecord } from '@/utils/helpers';
++import { apiClient } from './client';
++import { guardConfigConnection } from './configValue';
++import { pluginsApi } from './plugins';
++
++export const SUBSCRIPTION_PLUGIN = 'subscription-quota';
++const accountsPath = `/plugins/${SUBSCRIPTION_PLUGIN}/accounts`;
++const vendors = new Map([
++  ['Vercel AI Gateway', 'vercel'],
++  ['OpenCode Go', 'opencode'],
++  ['Command Code', 'command-code'],
++]);
++
++/** Project only known service names and opaque indices into the quota grid. */
++export function normalizeSubscriptionAccounts(data: unknown): AuthFileItem[] {
++  if (!isRecord(data) || !Array.isArray(data.accounts)) throw new Error('Invalid account list');
++  const seen = new Set<string>();
++  const files: AuthFileItem[] = [];
++  for (const account of data.accounts) {
++    if (!isRecord(account)) continue;
++    const { vendor, auth_index: authIndex } = account;
++    if (
++      typeof vendor !== 'string' ||
++      !vendors.has(vendor) ||
++      typeof authIndex !== 'string' ||
++      !/^[a-f0-9]{16}$/.test(authIndex) ||
++      seen.has(authIndex)
++    )
++      continue;
++    seen.add(authIndex);
++    files.push({
++      name: vendor,
++      authIndex,
++      provider: SUBSCRIPTION_PLUGIN,
++      quotaPluginId: SUBSCRIPTION_PLUGIN,
++      quotaProvider: vendors.get(vendor),
++      supportsQuota: true,
++      runtimeOnly: true,
++    });
++  }
++  return files;
++}
++
++export async function listSubscriptionAccounts(signal: AbortSignal) {
++  const assertCurrent = guardConfigConnection();
++  const { pluginsEnabled, plugins } = await pluginsApi.list(signal);
++  assertCurrent();
++  const plugin = plugins.find((item) => item.id === SUBSCRIPTION_PLUGIN);
++  if (
++    !pluginsEnabled ||
++    !plugin?.registered ||
++    !plugin.enabled ||
++    !plugin.effectiveEnabled ||
++    !plugin.supportsQuota ||
++    !plugin.management?.getPaths.includes(`/v0/management${accountsPath}`)
++  ) {
++    return [];
++  }
++  // The declared path is metadata only. Always call the fixed v8 route on this connection.
++  const data = await apiClient.get(`/plugin-routes/${SUBSCRIPTION_PLUGIN}${accountsPath}`, {
++    signal,
++    headers: {
++      'X-CPA-Plugin-Generation': String(plugin.management.generation),
++      'X-CPA-Plugin-SHA256': plugin.management.sha256,
++    },
++  });
++  assertCurrent();
++  return normalizeSubscriptionAccounts(data);
++}
+diff --git a/src/types/plugin.ts b/src/types/plugin.ts
+index bf373bb..3eedd36 100644
+--- a/src/types/plugin.ts
++++ b/src/types/plugin.ts
+@@ -39,6 +39,7 @@ export interface PluginOAuthProviderEntry {
+ }
+
+ export interface PluginListEntry {
++  management?: { generation: number; sha256: string; getPaths: string[] };
+   id: string;
+   path: string;
+   configured: boolean;
+diff --git a/src/types/quota.ts b/src/types/quota.ts
+index 5b19e17..dc01c79 100644
+--- a/src/types/quota.ts
++++ b/src/types/quota.ts
+@@ -280,6 +280,7 @@ export interface PluginQuotaMetric {
+ }
+
+ export interface PluginQuotaState extends AntigravityQuotaState {
++  subscriptionWindows?: boolean;
+   summary: PluginQuotaMetric[];
+ }
+
+diff --git a/tests/subscriptionQuota.test.ts b/tests/subscriptionQuota.test.ts
+new file mode 100644
+index 0000000..349a2e2
+--- /dev/null
++++ b/tests/subscriptionQuota.test.ts
+@@ -0,0 +1,127 @@
++import { describe, expect, spyOn, test } from 'bun:test';
++import { apiClient } from '@/services/api/client';
++import {
++  listSubscriptionAccounts,
++  normalizeSubscriptionAccounts,
++} from '@/services/api/subscriptionQuota';
++import { classifyQuotaFiles, filterEntriesBySearch } from '@/features/quota/logic';
++import { getQuotaCacheKey } from '@/utils/quota/identity';
++import { fetchPluginQuota } from '@/features/quota/providers/plugin/data';
++import i18n from '@/i18n';
++
++const account = { vendor: 'Vercel AI Gateway', auth_index: '1234abcd1234abcd' };
++const plugin = {
++  id: 'subscription-quota',
++  registered: true,
++  enabled: true,
++  effective_enabled: true,
++  supports_quota: true,
++  runtime_generation: 512345678901,
++  artifact_sha256: 'a'.repeat(64),
++  management_routes: [
++    { method: 'GET', path: '/v0/management/plugins/subscription-quota/accounts' },
++  ],
++};
++
++describe('subscription quota on the native grid', () => {
++  test('only recognized vendors and opaque indices survive, including distinct keys for one vendor', () => {
++    const files = normalizeSubscriptionAccounts({
++      accounts: [
++        null,
++        { ...account, account: 'private', email: 'private' },
++        account,
++        { ...account, auth_index: '1234abcd1234abce' },
++        { ...account, auth_index: 'malformed' },
++        { ...account, vendor: 'private', auth_index: 'abcdefff00000000' },
++      ],
++    });
++    expect(files).toHaveLength(2);
++    expect(JSON.stringify(files)).not.toContain('private');
++    expect(getQuotaCacheKey(files[0])).not.toBe(getQuotaCacheKey(files[1]));
++    const entries = classifyQuotaFiles(files);
++    expect(entries.map((e) => e.type)).toEqual(['plugin', 'plugin']);
++    expect(filterEntriesBySearch(entries, '34abce')).toHaveLength(1);
++    expect(normalizeSubscriptionAccounts({ accounts: [] })).toEqual([]);
++    expect(() => normalizeSubscriptionAccounts({})).toThrow();
++  });
++
++  test('uses the current declared scoped route, then the native v8 quota adapter', async () => {
++    const get = spyOn(apiClient, 'get')
++      .mockResolvedValueOnce({ plugins_enabled: true, plugins: [plugin] })
++      .mockResolvedValueOnce({ accounts: [account] });
++    const post = spyOn(apiClient, 'post').mockResolvedValue({
++      groups: [
++        {
++          displayName: 'Vercel Token Pass',
++          buckets: [{ window: 'monthly', remainingFraction: 0.894061 }],
++        },
++      ],
++    });
++    try {
++      const signal = new AbortController().signal;
++      const [file] = await listSubscriptionAccounts(signal);
++      expect(get).toHaveBeenLastCalledWith(
++        '/plugin-routes/subscription-quota/plugins/subscription-quota/accounts',
++        {
++          signal,
++          headers: {
++            'X-CPA-Plugin-Generation': String(plugin.runtime_generation),
++            'X-CPA-Plugin-SHA256': plugin.artifact_sha256,
++          },
++        }
++      );
++      const result = await fetchPluginQuota(file, i18n.t);
++      expect(post).toHaveBeenCalledWith('/plugins/subscription-quota/quota', {
++        auth_index: account.auth_index,
++      });
++      expect(result.groups[0].buckets[0].remainingFraction).toBe(0.894061);
++      expect(result.subscriptionWindows).toBe(true);
++    } finally {
++      get.mockRestore();
++      post.mockRestore();
++    }
++  });
++
++  test('never sends an account request for disabled, fused, unverified or mismatched routes', async () => {
++    for (const change of [
++      { registered: false },
++      { enabled: false },
++      { effective_enabled: false },
++      { supports_quota: false },
++      { fused: true },
++      { runtime_generation: 0 },
++      { runtime_generation: Number.MAX_SAFE_INTEGER + 1 },
++      { artifact_sha256: 'invalid' },
++      { management_routes: [{ method: 'GET', path: 'https://elsewhere.invalid/' }] },
++      { management_routes: [] },
++    ]) {
++      const get = spyOn(apiClient, 'get').mockResolvedValue({
++        plugins_enabled: true,
++        plugins: [{ ...plugin, ...change }],
++      });
++      try {
++        expect(await listSubscriptionAccounts(new AbortController().signal)).toEqual([]);
++        expect(get).toHaveBeenCalledTimes(1);
++      } finally {
++        get.mockRestore();
++      }
++    }
++  });
++
++  test('a new connection cannot inherit a pending discovery request', async () => {
++    const get = spyOn(apiClient, 'get').mockResolvedValue({
++      plugins_enabled: true,
++      plugins: [plugin],
++    });
++    const revision = spyOn(apiClient, 'getConnectionRevision')
++      .mockReturnValueOnce(1)
++      .mockReturnValue(2);
++    try {
++      await expect(listSubscriptionAccounts(new AbortController().signal)).rejects.toThrow();
++      expect(get).toHaveBeenCalledTimes(1);
++    } finally {
++      get.mockRestore();
++      revision.mockRestore();
++    }
++  });
++});
